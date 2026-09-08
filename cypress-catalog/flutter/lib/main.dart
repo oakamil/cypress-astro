@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:cedar_flutter/client_main.dart';
+import 'package:cedar_flutter/draw_util.dart';
 import 'catalog_browser.dart';
 import 'draw_catalog.dart';
 import 'goto_target.dart';
@@ -28,5 +29,10 @@ void main() {
           }
         },
       ),
-      /*updateServiceAvailable=*/ true);
+      /*updateServiceAvailable=*/ true,
+      objectLabeling: ObjectLabelingFunctions(
+        labelForEntry: (entry) => "${entry.catalogLabel}${entry.catalogEntry}",
+        commonNameForEntry: (entry) => entry.hasCommonName() ? entry.commonName : "",
+        bestDesignation: (entry, allEntries) => entry,
+      ));
 }
