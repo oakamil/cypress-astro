@@ -9,7 +9,7 @@ use cedar_elements::cedar_sky::{
     SelectedCatalogEntry,
 };
 use cedar_elements::cedar_sky_trait::{CedarSkyTrait, LocationInfo};
-use log::{debug, info, warn};
+use log::{debug, error, info, warn};
 use rusqlite::{Connection, OpenFlags, params};
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -42,7 +42,7 @@ pub struct CypressCatalog {
 
 impl CypressCatalog {
     pub fn new(db_path: &str, bsp_path: Option<&str>) -> Self {
-        Self {
+        let cat = Self {
             db_path: db_path.to_string(),
             bsp_path: bsp_path.map(|s| s.to_string()),
             db: Arc::new(std::sync::Mutex::new(None)),
@@ -50,15 +50,25 @@ impl CypressCatalog {
             object_types: std::sync::Mutex::new(Vec::new()),
             constellations: std::sync::Mutex::new(Vec::new()),
             query_cache: std::sync::Mutex::new(Vec::new()),
-        }
+        };
+        let _ = cat.open();
+        cat
     }
 
-    pub async fn open(&self) -> Result<(), CanonicalError> {
+    pub fn open(&self) -> Result<(), CanonicalError> {
         let mut db_lock = self.db.lock().unwrap();
         if db_lock.is_none() {
+            info!(
+                "CypressCatalog::open attempting to open SQLite at {}",
+                self.db_path
+            );
             let conn =
                 Connection::open_with_flags(&self.db_path, OpenFlags::SQLITE_OPEN_READ_WRITE)
                     .map_err(|e| {
+                        error!(
+                            "CypressCatalog::open failed to open {}: {}",
+                            self.db_path, e
+                        );
                         canonical_error::internal_error(&format!("Failed to open db: {}", e))
                     })?;
 
@@ -91,14 +101,44 @@ impl CypressCatalog {
                 conn.prepare("SELECT catalog_label, description FROM catalog_descriptions")
             {
                 let mut descs = Vec::new();
+                let mut seen_labels = std::collections::HashSet::new();
                 if let Ok(mut rows) = stmt.query([]) {
                     while let Ok(Some(row)) = rows.next() {
                         let label: String = row.get(0).unwrap_or_default();
-                        let desc: String = row.get(1).unwrap_or_default();
+                        let mut desc: String = row.get(1).unwrap_or_default();
+                        if !seen_labels.insert(label.clone()) {
+                            continue;
+                        }
+                        let name = if label == "Str" {
+                            "Named Stars".to_string()
+                        } else if desc.is_empty() {
+                            label.clone()
+                        } else {
+                            desc.clone()
+                        };
+                        if desc.is_empty() {
+                            desc = name.clone();
+                        }
                         descs.push(CatalogDescription {
-                            label: label.clone(),
-                            name: desc.clone(),
+                            label,
+                            name,
                             description: desc,
+                            source: String::new(),
+                            copyright: None,
+                            license: None,
+                        });
+                    }
+                }
+                for (ss_label, ss_name, ss_desc) in [
+                    ("Planet", "Planets", "Solar System Planets"),
+                    ("Asteroid", "Asteroids", "Solar System Asteroids"),
+                    ("Comet", "Comets", "Solar System Comets"),
+                ] {
+                    if seen_labels.insert(ss_label.to_string()) {
+                        descs.push(CatalogDescription {
+                            label: ss_label.to_string(),
+                            name: ss_name.to_string(),
+                            description: ss_desc.to_string(),
                             source: String::new(),
                             copyright: None,
                             license: None,
@@ -110,13 +150,28 @@ impl CypressCatalog {
 
             if let Ok(mut stmt) = conn.prepare("SELECT DISTINCT object_type, broad_category FROM catalog WHERE object_type IS NOT NULL") {
                 let mut types = Vec::new();
+                let mut seen_types = std::collections::HashSet::new();
                 if let Ok(mut rows) = stmt.query([]) {
                     while let Ok(Some(row)) = rows.next() {
                         let label: String = row.get(0).unwrap_or_default();
                         let broad: String = row.get(1).unwrap_or_default();
+                        if seen_types.insert(label.clone()) {
+                            types.push(ObjectType {
+                                label,
+                                broad_category: broad,
+                            });
+                        }
+                    }
+                }
+                for (ot_label, ot_broad) in [
+                    ("Planet", "planet"),
+                    ("Asteroid", "asteroid"),
+                    ("Comet", "comet"),
+                ] {
+                    if seen_types.insert(ot_label.to_string()) {
                         types.push(ObjectType {
-                            label,
-                            broad_category: broad,
+                            label: ot_label.to_string(),
+                            broad_category: ot_broad.to_string(),
                         });
                     }
                 }
@@ -127,18 +182,27 @@ impl CypressCatalog {
                 "SELECT DISTINCT constellation FROM catalog WHERE constellation IS NOT NULL",
             ) {
                 let mut consts = Vec::new();
+                let mut seen_consts = std::collections::HashSet::new();
                 if let Ok(mut rows) = stmt.query([]) {
                     while let Ok(Some(row)) = rows.next() {
                         let label: String = row.get(0).unwrap_or_default();
-                        consts.push(Constellation {
-                            label: label.clone(),
-                            name: label,
-                        });
+                        if seen_consts.insert(label.clone()) {
+                            consts.push(Constellation {
+                                label: label.clone(),
+                                name: label,
+                            });
+                        }
                     }
                 }
                 *self.constellations.lock().unwrap() = consts;
             }
 
+            info!(
+                "CypressCatalog::open successfully initialized: {} descriptions, {} object types, {} constellations",
+                self.catalog_descriptions.lock().unwrap().len(),
+                self.object_types.lock().unwrap().len(),
+                self.constellations.lock().unwrap().len()
+            );
             *db_lock = Some(conn);
         }
         Ok(())
@@ -381,6 +445,7 @@ impl CedarSkyTrait for CypressCatalog {
     }
 
     async fn initialize_solar_system(&mut self, timestamp: SystemTime) {
+        let _ = self.open();
         let bsp_path = if let Some(p) = &self.bsp_path {
             p.clone()
         } else {
@@ -658,15 +723,30 @@ impl CedarSkyTrait for CypressCatalog {
     }
 
     fn get_catalog_descriptions(&self) -> Vec<CatalogDescription> {
-        self.catalog_descriptions.lock().unwrap().clone()
+        let mut descs = self.catalog_descriptions.lock().unwrap().clone();
+        if descs.is_empty() {
+            let _ = self.open();
+            descs = self.catalog_descriptions.lock().unwrap().clone();
+        }
+        descs
     }
 
     fn get_object_types(&self) -> Vec<ObjectType> {
-        self.object_types.lock().unwrap().clone()
+        let mut types = self.object_types.lock().unwrap().clone();
+        if types.is_empty() {
+            let _ = self.open();
+            types = self.object_types.lock().unwrap().clone();
+        }
+        types
     }
 
     fn get_constellations(&self) -> Vec<Constellation> {
-        self.constellations.lock().unwrap().clone()
+        let mut consts = self.constellations.lock().unwrap().clone();
+        if consts.is_empty() {
+            let _ = self.open();
+            consts = self.constellations.lock().unwrap().clone();
+        }
+        consts
     }
 
     async fn query_catalog_entries(
@@ -685,7 +765,7 @@ impl CedarSkyTrait for CypressCatalog {
         sky_location: Option<CelestialCoord>,
         location_info: Option<LocationInfo>,
     ) -> Result<(Vec<SelectedCatalogEntry>, usize), CanonicalError> {
-        self.open().await?;
+        self.open()?;
 
         if let Ok(cache_lock) = self.query_cache.lock() {
             if let Some(cache) = cache_lock.iter().rev().find(|cache| {
@@ -828,7 +908,19 @@ impl CedarSkyTrait for CypressCatalog {
         }
 
         if !object_type_label.is_empty() {
-            let in_clause = object_type_label
+            let mut mapped_types: Vec<String> = Vec::new();
+            for ot in object_type_label {
+                let lower = ot.to_lowercase();
+                if lower == "multiple star" {
+                    mapped_types.push("multiple star".to_string());
+                    mapped_types.push("double star".to_string());
+                    mapped_types.push("triple star".to_string());
+                } else {
+                    mapped_types.push(lower);
+                }
+            }
+            mapped_types.dedup();
+            let in_clause = mapped_types
                 .iter()
                 .map(|_| "?")
                 .collect::<Vec<_>>()
@@ -839,14 +931,17 @@ impl CedarSkyTrait for CypressCatalog {
                 "NOT IN"
             };
             selection.push_str(&format!(" AND LOWER(object_type) {} ({})", op, in_clause));
-            for lbl in object_type_label {
-                args.push(rusqlite::types::Value::Text(lbl.to_lowercase()));
+            for lbl in mapped_types {
+                args.push(rusqlite::types::Value::Text(lbl));
             }
         }
 
         if let Some(dist) = max_distance {
             if let Some(target) = sky_location.as_ref() {
-                let target_ra = target.ra;
+                let mut target_ra = target.ra % 360.0;
+                if target_ra < 0.0 {
+                    target_ra += 360.0;
+                }
                 let target_dec = target.dec;
                 let cos_dec = target_dec.to_radians().cos();
                 let dist_sq = dist * dist;
@@ -885,8 +980,16 @@ impl CedarSkyTrait for CypressCatalog {
                 };
 
                 let dist_condition = format!(
-                    "(((ra - {}) * {}) * ((ra - {}) * {}) + (dec - {}) * (dec - {})) <= {}",
-                    target_ra, cos_dec, target_ra, cos_dec, target_dec, target_dec, dist_sq
+                    "((MIN(ABS(ra - {}), 360.0 - ABS(ra - {})) * {}) * (MIN(ABS(ra - {}), 360.0 - ABS(ra - {})) * {}) + (dec - {}) * (dec - {})) <= {}",
+                    target_ra,
+                    target_ra,
+                    cos_dec,
+                    target_ra,
+                    target_ra,
+                    cos_dec,
+                    target_dec,
+                    target_dec,
+                    dist_sq
                 );
                 selection.push_str(&format!(" AND {} AND {}", bbox_condition, dist_condition));
             }
@@ -989,12 +1092,22 @@ impl CedarSkyTrait for CypressCatalog {
                 }
                 Some(Ordering::SkyLocation) => {
                     if let Some(target) = sky_location.as_ref() {
-                        let target_ra = target.ra;
+                        let mut target_ra = target.ra % 360.0;
+                        if target_ra < 0.0 {
+                            target_ra += 360.0;
+                        }
                         let target_dec = target.dec;
                         let cos_dec = target_dec.to_radians().cos();
                         format!(
-                            "ORDER BY (((ra - {}) * {}) * ((ra - {}) * {}) + (dec - {}) * (dec - {})) ASC NULLS LAST",
-                            target_ra, cos_dec, target_ra, cos_dec, target_dec, target_dec
+                            "ORDER BY ((MIN(ABS(ra - {}), 360.0 - ABS(ra - {})) * {}) * (MIN(ABS(ra - {}), 360.0 - ABS(ra - {})) * {}) + (dec - {}) * (dec - {})) ASC NULLS LAST",
+                            target_ra,
+                            target_ra,
+                            cos_dec,
+                            target_ra,
+                            target_ra,
+                            cos_dec,
+                            target_dec,
+                            target_dec
                         )
                     } else {
                         format!("ORDER BY c.magnitude ASC NULLS LAST, {} ASC", priority_case)
@@ -1067,6 +1180,7 @@ impl CedarSkyTrait for CypressCatalog {
                         }
 
                         let entry = CatalogEntry {
+                            dim_mag: None,
                             catalog_label: out_label,
                             catalog_entry: out_entry,
                             coord: Some(CelestialCoord {
@@ -1280,6 +1394,7 @@ impl CedarSkyTrait for CypressCatalog {
                     }
 
                     Ok(CatalogEntry {
+                        dim_mag: None,
                         catalog_label: out_label,
                         catalog_entry: out_entry,
                         coord: Some(CelestialCoord {
@@ -1314,5 +1429,71 @@ impl CedarSkyTrait for CypressCatalog {
         } else {
             Err(canonical_error::not_found_error("entry not found"))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_catalog_metadata_immediately_loaded() {
+        let cat = CypressCatalog::new("data/catalog.db", Some("data/de421.bsp"));
+        let descs = cat.get_catalog_descriptions();
+        assert!(
+            !descs.is_empty(),
+            "Catalog descriptions must not be empty on creation"
+        );
+
+        let labels: Vec<String> = descs.iter().map(|d| d.label.clone()).collect();
+        assert!(labels.contains(&"M".to_string()), "Messier must be present");
+        assert!(labels.contains(&"NGC".to_string()), "NGC must be present");
+        assert!(labels.contains(&"IC".to_string()), "IC must be present");
+        assert!(
+            labels.contains(&"C".to_string()),
+            "Caldwell must be present"
+        );
+        assert!(
+            labels.contains(&"Planet".to_string()),
+            "Planet must be present"
+        );
+        assert!(
+            labels.contains(&"Asteroid".to_string()),
+            "Asteroid must be present"
+        );
+        assert!(
+            labels.contains(&"Comet".to_string()),
+            "Comet must be present"
+        );
+        assert!(
+            labels.contains(&"Str".to_string()),
+            "Named stars (Str) must be present"
+        );
+
+        // Verify Str name is descriptive
+        let str_desc = descs.iter().find(|d| d.label == "Str").unwrap();
+        assert_eq!(str_desc.name, "Named Stars");
+
+        // Verify no duplicate labels
+        let mut seen = std::collections::HashSet::new();
+        for l in &labels {
+            assert!(seen.insert(l), "Duplicate catalog label found: {}", l);
+        }
+
+        let types = cat.get_object_types();
+        assert!(
+            !types.is_empty(),
+            "Object types must not be empty on creation"
+        );
+        let type_labels: Vec<String> = types.iter().map(|t| t.label.clone()).collect();
+        assert!(type_labels.contains(&"Galaxy".to_string()));
+        assert!(type_labels.contains(&"Double Star".to_string()));
+        assert!(type_labels.contains(&"Planet".to_string()));
+
+        let consts = cat.get_constellations();
+        assert!(
+            !consts.is_empty(),
+            "Constellations must not be empty on creation"
+        );
     }
 }

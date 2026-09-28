@@ -43,20 +43,26 @@ where
     <C::Size as DisplaySize>::Buffer: Send + Sync,
 {
     driver: Ssd1306Driver<Interface, C::Size, BufferedGraphicsMode<C::Size>>,
+    is_on: bool,
+    is_initialized: bool,
 }
 
 impl<C: Ssd1306Config> Ssd1306Display<C>
 where
     <C::Size as DisplaySize>::Buffer: Send + Sync,
 {
-    pub fn new() -> Result<Self, Box<dyn Error>> {
+    pub fn new(addr: u8) -> Result<Self, Box<dyn Error>> {
         let i2c = I2c::new()?;
-        let interface = I2CDisplayInterface::new(i2c);
+        let interface = I2CDisplayInterface::new_custom_address(i2c, addr);
 
         let driver = Ssd1306Driver::new(interface, C::create_size(), DisplayRotation::Rotate0)
             .into_buffered_graphics_mode();
 
-        Ok(Self { driver })
+        Ok(Self {
+            driver,
+            is_on: false,
+            is_initialized: false,
+        })
     }
 }
 
@@ -66,18 +72,29 @@ where
     <C::Size as DisplaySize>::Buffer: Send + Sync,
 {
     async fn turn_on(&mut self) -> Result<(), Box<dyn Error>> {
-        self.driver
-            .init()
-            .map_err(|e| Box::<dyn Error>::from(format!("{:?}", e)))?;
-        self.driver
-            .set_display_on(true)
-            .map_err(|e| Box::<dyn Error>::from(format!("{:?}", e)))
+        if !self.is_initialized {
+            self.driver
+                .init()
+                .map_err(|e| Box::<dyn Error>::from(format!("{:?}", e)))?;
+            self.is_initialized = true;
+        }
+        if !self.is_on {
+            self.driver
+                .set_display_on(true)
+                .map_err(|e| Box::<dyn Error>::from(format!("{:?}", e)))?;
+            self.is_on = true;
+        }
+        Ok(())
     }
 
     async fn turn_off(&mut self) -> Result<(), Box<dyn Error>> {
-        self.driver
-            .set_display_on(false)
-            .map_err(|e| Box::<dyn Error>::from(format!("{:?}", e)))
+        if self.is_on {
+            self.driver
+                .set_display_on(false)
+                .map_err(|e| Box::<dyn Error>::from(format!("{:?}", e)))?;
+            self.is_on = false;
+        }
+        Ok(())
     }
 
     async fn flush(&mut self) -> Result<(), Box<dyn Error>> {
@@ -87,9 +104,17 @@ where
     }
 
     async fn set_brightness(&mut self, brightness: u8) -> Result<(), Box<dyn Error>> {
-        self.driver
-            .set_brightness(Brightness::custom(1, brightness))
-            .map_err(|e| Box::<dyn Error>::from(format!("{:?}", e)))
+        if brightness == 0 {
+            self.turn_off().await?;
+        } else {
+            if !self.is_on {
+                self.turn_on().await?;
+            }
+            self.driver
+                .set_brightness(Brightness::custom(1, brightness))
+                .map_err(|e| Box::<dyn Error>::from(format!("{:?}", e)))?;
+        }
+        Ok(())
     }
 }
 

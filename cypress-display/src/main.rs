@@ -1,16 +1,9 @@
 // Required Notice: Copyright (c) 2026 Omair Kamil
 // See LICENSE file in root directory for license terms.
 
-mod cedar_client;
-mod display;
-mod prefs;
-mod renderer;
-mod ssd1306;
-mod ssd1309;
-mod ssd1351;
-mod st7789;
-mod web;
-
+use cypress_display::{
+    button, cedar_client, display, prefs, renderer, ssd1306, ssd1309, ssd1351, st7789, web,
+};
 use std::{
     sync::{
         Arc, RwLock,
@@ -25,7 +18,6 @@ use embedded_graphics::{
     draw_target::DrawTarget, geometry::OriginDimensions, pixelcolor::PixelColor,
 };
 use renderer::{DrawState, RotatedDisplay, Rotation, draw_ui};
-use rppal::gpio::{Event, Gpio, InputPin, Trigger};
 use simple_signal::{self, Signal};
 use tokio::time::sleep;
 use web::{Framebuffer, ServerContext};
@@ -88,8 +80,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let buttons_enabled = args.contains("--buttons");
 
     let cli_brightness = match args.opt_value_from_str::<_, u32>("--brightness")? {
-        Some(val) if (1..=255).contains(&val) => Some(val as u8),
-        Some(_) => return Err("Brightness must be between 1 and 255".into()),
+        Some(val) if (0..=240).contains(&val) => Some(val as u8),
+        Some(_) => return Err("Brightness must be between 0 and 240".into()),
         None => None,
     };
 
@@ -107,6 +99,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let file_brightness = prefs::load_brightness();
     let initial_brightness = cli_brightness.unwrap_or(file_brightness);
+    let initial_brightness = (initial_brightness.min(240) / 16) * 16;
 
     let file_rotation = prefs::load_rotation();
     let initial_rotation = cli_rotation.unwrap_or(file_rotation);
@@ -128,12 +121,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         frame: shared_frame.clone(),
     };
 
-    // Store button handles to keep pins/interrupts alive
-    let _button_handles = if buttons_enabled {
-        start_button_monitor(shared_brightness.clone(), shared_rotation.clone())
-    } else {
-        Vec::new()
-    };
+    // Initialize button monitor
+    if buttons_enabled {
+        button::start_single_button_monitor(
+            button::DEFAULT_BUTTON_PIN,
+            shared_brightness.clone(),
+            shared_rotation.clone(),
+        );
+    }
 
     web::start_server(server_ctx)?;
 
@@ -162,7 +157,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .await?
         }
         2 => {
-            let raw_disp = ssd1306::Ssd1306_128_64::new()?;
+            let raw_disp = ssd1306::Ssd1306_128_64::new(0x3C)?;
             let disp = RotatedDisplay::new_binary_128_64(raw_disp, current_rotation);
             run_display(
                 disp,
@@ -177,7 +172,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .await?
         }
         3 => {
-            let raw_disp = ssd1306::Ssd1306_128_32::new()?;
+            let raw_disp = ssd1306::Ssd1306_128_32::new(0x3C)?;
             let disp = RotatedDisplay::new_binary_128_32(raw_disp, current_rotation);
             run_display(
                 disp,
@@ -374,83 +369,4 @@ where
 
     disp.parent.turn_off().await?;
     Ok(())
-}
-
-// Returned Vec<InputPin> must be kept alive for interrupts to function
-fn start_button_monitor(brightness: Arc<AtomicU8>, rotation: Arc<AtomicU16>) -> Vec<InputPin> {
-    let mut kept_pins = Vec::new();
-
-    let gpio = match Gpio::new() {
-        Ok(g) => g,
-        Err(e) => {
-            eprintln!("GPIO initialization failed (Buttons disabled): {}", e);
-            return Vec::new();
-        }
-    };
-
-    // Helper to configure a pin, set async interrupt, and store it
-    let mut setup_pin =
-        |pin_num: u8, callback: Box<dyn FnMut(Event) + Send + 'static>| match gpio.get(pin_num) {
-            Ok(p) => {
-                let mut pin = p.into_input_pullup();
-                match pin.set_async_interrupt(
-                    Trigger::FallingEdge,
-                    Some(Duration::from_millis(50)),
-                    callback,
-                ) {
-                    Ok(_) => {
-                        println!("Button enabled on Pin {}", pin_num);
-                        kept_pins.push(pin);
-                    }
-                    Err(e) => eprintln!("Failed to set interrupt for Pin {}: {}", pin_num, e),
-                }
-            }
-            Err(e) => eprintln!("Failed to get Pin {}: {}", pin_num, e),
-        };
-
-    // Pin 21: Increase Brightness
-    let b_inc = brightness.clone();
-    setup_pin(
-        21,
-        Box::new(move |_| {
-            println!("Button: Brightness Up");
-            let current = b_inc.load(Ordering::Relaxed);
-            let new_val = ((current + 8) % 255).max(5);
-            b_inc.store(new_val, Ordering::Relaxed);
-            prefs::save_brightness(new_val);
-        }),
-    );
-
-    // Pin 16: Decrease Brightness
-    let b_dec = brightness.clone();
-    setup_pin(
-        16,
-        Box::new(move |_| {
-            println!("Button: Brightness Down");
-            let current = b_dec.load(Ordering::Relaxed);
-            let new_val = ((current - 8) % 255).max(5);
-            b_dec.store(new_val, Ordering::Relaxed);
-            prefs::save_brightness(new_val);
-        }),
-    );
-
-    // Pin 20: Cycle Rotation
-    let r_cycle = rotation.clone();
-    setup_pin(
-        20,
-        Box::new(move |_| {
-            println!("Button: Rotation");
-            let current = r_cycle.load(Ordering::Relaxed);
-            let new_val = match current {
-                0 => 90,
-                90 => 180,
-                180 => 270,
-                _ => 0,
-            };
-            r_cycle.store(new_val, Ordering::Relaxed);
-            prefs::save_rotation(new_val);
-        }),
-    );
-
-    kept_pins
 }

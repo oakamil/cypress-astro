@@ -1,9 +1,13 @@
 // Required Notice: Copyright (c) 2026 Omair Kamil
 // See LICENSE file in root directory for license terms.
 //
+mod display_task;
 // Note: This implementation is intended for aarch64 only.
 
+use std::sync::atomic::AtomicBool;
 use std::{path::Path, sync::Arc};
+
+pub static IMU_PROBING_COMPLETE: AtomicBool = AtomicBool::new(false);
 
 use cypress_imu::cedar_imu::CedarImuWrapper;
 use cypress_solver::Tetra3Solver;
@@ -372,6 +376,14 @@ fn main() {
     cedar_camera::rpi_camera::set_converter(convert_to_8bit_optimized);
     cedar_elements::image_utils::set_rotate_crop_fn(custom_rotate_image_and_crop);
 
+    std::thread::spawn(|| {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(display_task::run_display_if_present());
+    });
+
     server_main(
         "Copyright (c) 2026 Steven Rosenthal smr@dt3.org.\n\
          Licensed for non-commercial use.\n\
@@ -389,17 +401,106 @@ fn main() {
             let catalog_path = "../cedar/data/catalog.db";
             let catalog = CypressCatalog::new(catalog_path, Some("../cedar/data/de421.bsp"));
 
+            // Surgically repair corrupted catalog preferences if catalog_label or object_type_label was emptied out,
+            // while preserving 100% of all user preferences (boresight calibration, eyepiece FOV, location, theme, etc.)
+            let prefs_path_str = std::env::args()
+                .position(|arg| arg == "--ui_prefs")
+                .and_then(|idx| std::env::args().nth(idx + 1))
+                .unwrap_or_else(|| "./cedar_ui_prefs.binpb".to_string());
+            let prefs_path = std::path::Path::new(&prefs_path_str);
+            if prefs_path.exists() {
+                if let Ok(bytes) = std::fs::read(prefs_path) {
+                    use prost::Message;
+                    if let Ok(mut prefs) = cedar_elements::cedar::Preferences::decode(&*bytes) {
+                        let mut modified = false;
+                        let available_catalogs: Vec<String> = catalog
+                            .get_catalog_descriptions()
+                            .into_iter()
+                            .map(|d| d.label)
+                            .collect();
+                        let available_types: Vec<String> = catalog
+                            .get_object_types()
+                            .into_iter()
+                            .map(|t| t.label)
+                            .collect();
+
+                        if let Some(cm) = prefs.catalog_entry_match.as_mut() {
+                            if cm.catalog_label.is_empty() && !available_catalogs.is_empty() {
+                                log::info!(
+                                    "Surgically repairing empty catalog_label in {:?}",
+                                    prefs_path
+                                );
+                                cm.catalog_label = available_catalogs
+                                    .iter()
+                                    .filter(|l| l.as_str() != "WDS")
+                                    .cloned()
+                                    .collect();
+                                prefs.known_catalog_label = available_catalogs.clone();
+                                modified = true;
+                            }
+                            if cm.object_type_label.is_empty() && !available_types.is_empty() {
+                                log::info!(
+                                    "Surgically repairing empty object_type_label in {:?}",
+                                    prefs_path
+                                );
+                                cm.object_type_label = available_types.clone();
+                                prefs.known_object_type_label = available_types.clone();
+                                modified = true;
+                            }
+                        } else if !available_catalogs.is_empty() {
+                            log::info!(
+                                "Initializing missing catalog_entry_match in {:?}",
+                                prefs_path
+                            );
+                            prefs.catalog_entry_match =
+                                Some(cedar_elements::cedar_sky::CatalogEntryMatch {
+                                    faintest_magnitude: Some(12),
+                                    match_catalog_label: true,
+                                    catalog_label: available_catalogs
+                                        .iter()
+                                        .filter(|l| l.as_str() != "WDS")
+                                        .cloned()
+                                        .collect(),
+                                    match_object_type_label: true,
+                                    object_type_label: available_types.clone(),
+                                });
+                            prefs.known_catalog_label = available_catalogs.clone();
+                            prefs.known_object_type_label = available_types.clone();
+                            modified = true;
+                        }
+
+                        if modified {
+                            let mut out_bytes = Vec::new();
+                            if prefs.encode(&mut out_bytes).is_ok() {
+                                if let Err(e) = std::fs::write(prefs_path, out_bytes) {
+                                    log::error!(
+                                        "Failed to write repaired preferences to {:?}: {:?}",
+                                        prefs_path,
+                                        e
+                                    );
+                                } else {
+                                    log::info!(
+                                        "Successfully updated {:?} with restored catalog selections while preserving all other user preferences.",
+                                        prefs_path
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             // Start the comet update listener on port 8081
             catalog.start_comet_upload_server(8081);
             let catalog_arc: Arc<Mutex<dyn CedarSkyTrait + Send>> = Arc::new(Mutex::new(catalog));
 
-            println!("Probing I2C bus for IMU sensors...");
+            log::info!("Probing I2C bus for IMU sensors...");
 
             let try_init = |name: &str,
                             result: Option<Arc<Mutex<dyn ImuTrait + Send>>>|
              -> Option<Arc<Mutex<dyn ImuTrait + Send>>> {
                 if result.is_some() {
-                    println!("{} successfully initialized!", name);
+                    log::info!("{} successfully initialized!", name);
                 }
                 result
             };
@@ -410,7 +511,7 @@ fn main() {
 
             let imu: Option<Arc<Mutex<dyn ImuTrait + Send>>> = None
                 .or_else(|| {
-                    Bno085Device::new(10, 0x4B, true, Some(3))
+                    Bno085Device::new(10, 0x4B, true, Some(3), false)
                         .ok()
                         .and_then(|device| {
                             Imu::start(device, imu_storage.clone()).ok().map(|engine| {
@@ -423,7 +524,7 @@ fn main() {
                         .and_then(|r| try_init("BNO085 (0x4B on bus 3)", Some(r)))
                 })
                 .or_else(|| {
-                    Bno085Device::new(10, 0x4A, true, Some(3))
+                    Bno085Device::new(10, 0x4A, true, Some(3), false)
                         .ok()
                         .and_then(|device| {
                             Imu::start(device, imu_storage.clone()).ok().map(|engine| {
@@ -436,7 +537,7 @@ fn main() {
                         .and_then(|r| try_init("BNO085 (0x4A on bus 3)", Some(r)))
                 })
                 .or_else(|| {
-                    Bno085Device::new(10, 0x4B, true, None)
+                    Bno085Device::new(10, 0x4B, true, None, false)
                         .ok()
                         .and_then(|device| {
                             Imu::start(device, imu_storage.clone()).ok().map(|engine| {
@@ -449,7 +550,7 @@ fn main() {
                         .and_then(|r| try_init("BNO085 (0x4B)", Some(r)))
                 })
                 .or_else(|| {
-                    Bno085Device::new(10, 0x4A, true, None)
+                    Bno085Device::new(10, 0x4A, true, None, false)
                         .ok()
                         .and_then(|device| {
                             Imu::start(device, imu_storage.clone()).ok().map(|engine| {
@@ -462,7 +563,7 @@ fn main() {
                         .and_then(|r| try_init("BNO085 (0x4A)", Some(r)))
                 })
                 .or_else(|| {
-                    Bno055Device::new(10, 0x28)
+                    Bno055Device::new(10, 0x28, false)
                         .ok()
                         .and_then(|device| {
                             Imu::start(device, imu_storage.clone()).ok().map(|engine| {
@@ -475,7 +576,7 @@ fn main() {
                         .and_then(|r| try_init("BNO055 (0x28)", Some(r)))
                 })
                 .or_else(|| {
-                    Bno055Device::new(10, 0x29)
+                    Bno055Device::new(10, 0x29, false)
                         .ok()
                         .and_then(|device| {
                             Imu::start(device, imu_storage.clone()).ok().map(|engine| {
@@ -488,7 +589,7 @@ fn main() {
                         .and_then(|r| try_init("BNO055 (0x29)", Some(r)))
                 })
                 .or_else(|| {
-                    Bmi160Device::new(0x68)
+                    Bmi160Device::new(0x68, false)
                         .ok()
                         .and_then(|device| {
                             Imu::start(device, imu_storage.clone()).ok().map(|engine| {
@@ -501,7 +602,7 @@ fn main() {
                         .and_then(|r| try_init("BMI160 (0x68)", Some(r)))
                 })
                 .or_else(|| {
-                    Bmi160Device::new(0x69)
+                    Bmi160Device::new(0x69, false)
                         .ok()
                         .and_then(|device| {
                             Imu::start(device, imu_storage.clone()).ok().map(|engine| {
@@ -514,7 +615,7 @@ fn main() {
                         .and_then(|r| try_init("BMI160 (0x69)", Some(r)))
                 })
                 .or_else(|| {
-                    MpuXxxxDevice::new(10, 0x68)
+                    MpuXxxxDevice::new(10, 0x68, false)
                         .ok()
                         .and_then(|device| {
                             Imu::start(device, imu_storage.clone()).ok().map(|engine| {
@@ -529,7 +630,7 @@ fn main() {
                         .and_then(|r| try_init("MPU Series (0x68)", Some(r)))
                 })
                 .or_else(|| {
-                    MpuXxxxDevice::new(10, 0x69)
+                    MpuXxxxDevice::new(10, 0x69, false)
                         .ok()
                         .and_then(|device| {
                             Imu::start(device, imu_storage.clone()).ok().map(|engine| {
@@ -545,8 +646,9 @@ fn main() {
                 });
 
             if imu.is_none() {
-                println!("No IMU sensor found on standard I2C addresses. Running without IMU.");
+                log::warn!("No IMU sensor found on standard I2C addresses. Running without IMU.");
             }
+            IMU_PROBING_COMPLETE.store(true, std::sync::atomic::Ordering::Release);
             (Some(catalog_arc), None, imu, None, Some(solver_arc))
         },
         Some(2),

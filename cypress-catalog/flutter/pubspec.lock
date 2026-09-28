@@ -47,7 +47,7 @@ packages:
       path: "../../../cedar-aim/cedar_flutter"
       relative: true
     source: path
-    version: "1.2.4+30"
+    version: "1.2.7+33"
   characters:
     dependency: transitive
     description:

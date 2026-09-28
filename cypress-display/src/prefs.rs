@@ -13,10 +13,7 @@ pub struct AppPrefs {
 }
 
 pub fn get_prefs_path() -> Result<PathBuf, Box<dyn std::error::Error>> {
-    let mut path = std::env::current_exe()?;
-    path.pop();
-    path.push(PREFS_FILENAME);
-    Ok(path)
+    Ok(std::env::current_dir()?.join(PREFS_FILENAME))
 }
 
 fn load_prefs() -> AppPrefs {

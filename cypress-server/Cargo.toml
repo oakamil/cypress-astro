@@ -9,13 +9,19 @@ path = "src/main.rs"
 
 [dependencies]
 cedar-camera = { path = "../../cedar-camera", features = ["rpi"] }
+rppal = { version = "0.22.1", features = ["embedded-hal", "embedded-hal-nb"] }
+cypress-display = { path = "../cypress-display", default-features = false }
 cedar-elements = { path = "../../cedar-server/elements" }
 cedar-server = { path = "../../cedar-server/server" }
 cypress-catalog = { path = "../cypress-catalog" }
 cypress-solver = { path = "../cypress-solver" }
 cypress-imu = { path = "../cypress-imu" }
 image = "0.25.10"
-olive-imu = { git = "https://github.com/oakamil/olive-solve.git" }
+#olive-imu = { git = "https://github.com/oakamil/olive-solve.git" }
+olive-imu = { path = "../../olive-solve/olive-imu" }
 pico-args = "0.5.0"
 tokio = { version = "1.0", features = ["rt-multi-thread", "sync"] }
 tetra3 = { git = "https://github.com/oakamil/olive-solve.git" }
+embedded-graphics = "0.8"
+log = "0.4"
+prost = "0.12"

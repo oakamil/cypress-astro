@@ -42,11 +42,15 @@ pub struct CedarResponse {
 
 pub struct CedarClient {
     client: Option<GrpcClient<Channel>>,
+    was_disconnected: bool,
 }
 
 impl CedarClient {
     pub fn new() -> Self {
-        CedarClient { client: None }
+        CedarClient {
+            client: None,
+            was_disconnected: true,
+        }
     }
 
     // This function tries to (re-)connect to the Cedar gRPC service if
@@ -64,6 +68,20 @@ impl CedarClient {
         let client = self.client.as_mut().unwrap();
         let resp = Self::get_state_impl(client).await;
         debug!("Generated response: {:?}", resp);
+
+        if resp.status == ResponseStatus::RpcFailed {
+            if !self.was_disconnected {
+                warn!("Lost connection to Cedar server. Will attempt to reconnect.");
+                self.was_disconnected = true;
+            }
+            self.client = None;
+        } else {
+            if self.was_disconnected {
+                log::info!("Connected to Cedar server.");
+                self.was_disconnected = false;
+            }
+        }
+
         resp
     }
 
@@ -75,7 +93,10 @@ impl CedarClient {
                 self.client = Some(c);
             }
             Err(e) => {
-                warn!("Unable to connect go Cedar server: {}", e);
+                if !self.was_disconnected {
+                    warn!("Unable to connect to Cedar server: {}", e);
+                    self.was_disconnected = true;
+                }
             }
         }
     }
@@ -147,7 +168,7 @@ impl CedarClient {
                 }
             }
             Err(e) => {
-                warn!("Failed to get frame: {}", e);
+                debug!("Failed to get frame: {}", e);
                 CedarResponse {
                     status: ResponseStatus::RpcFailed,
                     server_state: None,
